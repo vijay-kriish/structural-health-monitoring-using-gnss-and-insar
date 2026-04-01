@@ -1,6 +1,8 @@
+
 import json
 import sys
 import time
+from html import escape
 from pathlib import Path
 
 import numpy as np
@@ -45,9 +47,10 @@ def inject_theme():
         .kicker { color: #7dd3fc; font-size: .82rem; text-transform: uppercase; letter-spacing: .16rem; }
         .title { color: #f8fbff; font-size: 2.2rem; font-weight: 700; line-height: 1.04; margin-top: .25rem; }
         .copy { color: #b8cbdf; font-size: 1rem; margin-top: .45rem; }
-        .metric-card { padding: 1rem 1.1rem; min-height: 120px; }
+        .metric-card { padding: 1rem 1.1rem; min-height: 120px; display: flex; flex-direction: column; gap: .28rem; }
         .metric-label { color: #7f99b4; font-size: .8rem; text-transform: uppercase; letter-spacing: .08rem; }
-        .metric-value { color: #f7fbff; font-size: 1.65rem; font-weight: 700; margin-top: .3rem; }
+        .metric-value { color: #f7fbff; font-size: 1.65rem; font-weight: 700; margin-top: .3rem; line-height: 1.08; overflow-wrap: anywhere; }
+        .metric-value-compact { font-size: clamp(1.02rem, 1.35vw, 1.45rem); }
         .metric-copy { color: #9fb8ce; font-size: .88rem; margin-top: .35rem; line-height: 1.35; }
         .pipe-card { padding: 1rem; min-height: 190px; }
         .pipe-stage { color: #eff7ff; font-size: 1.02rem; font-weight: 700; margin-bottom: .35rem; }
@@ -95,13 +98,21 @@ def load_summary():
     return merged
 
 
+def format_model_name(name):
+    value = str(name or "ensemble").strip()
+    cleaned = value.replace("_", " ").replace("-", " ")
+    return " ".join(part.upper() if part.lower() == "xai" else part.capitalize() for part in cleaned.split())
+
+
 def metric_card(column, label, value, copy):
+    value_text = str(value)
+    value_class = "metric-value metric-value-compact" if len(value_text) > 20 else "metric-value"
     column.markdown(
         (
             '<div class="metric-card">'
-            f'<div class="metric-label">{label}</div>'
-            f'<div class="metric-value">{value}</div>'
-            f'<div class="metric-copy">{copy}</div>'
+            f'<div class="metric-label">{escape(str(label))}</div>'
+            f'<div class="{value_class}">{escape(value_text)}</div>'
+            f'<div class="metric-copy">{escape(str(copy))}</div>'
             "</div>"
         ),
         unsafe_allow_html=True,
@@ -266,7 +277,24 @@ def build_bridge_figure(pred_df, bridge_name):
     return figure
 
 
-def line_chart(frame, columns, title, colors, selected_timestamp=None):
+def prepare_gnss_demo_frame(frame):
+    required = {"timestamp", "x", "y", "z"}
+    if frame.empty or not required.issubset(frame.columns):
+        return pd.DataFrame()
+    gnss = frame[["timestamp", "x", "y", "z"]].copy()
+    gnss["timestamp"] = pd.to_datetime(gnss["timestamp"], errors="coerce")
+    gnss = gnss.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    if gnss.empty:
+        return gnss
+    baseline = gnss.loc[0, ["x", "y", "z"]]
+    for axis in ["x", "y", "z"]:
+        gnss[f"{axis}_mm"] = (pd.to_numeric(gnss[axis], errors="coerce") - float(baseline[axis])) * 1000.0
+    gnss = gnss.dropna(subset=["x_mm", "y_mm", "z_mm"]).reset_index(drop=True)
+    gnss["total_mm"] = np.sqrt(gnss["x_mm"] ** 2 + gnss["y_mm"] ** 2 + gnss["z_mm"] ** 2)
+    return gnss
+
+
+def line_chart(frame, columns, title, colors, selected_timestamp=None, yaxis_title=None):
     figure = go.Figure()
     for column, color in zip(columns, colors):
         if column in frame.columns:
@@ -276,7 +304,10 @@ def line_chart(frame, columns, title, colors, selected_timestamp=None):
     figure.update_layout(
         title=title, height=320, margin={"l": 0, "r": 0, "t": 38, "b": 0},
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font={"color": "#eaf4ff"},
-        xaxis={"title": None}, yaxis={"title": None, "gridcolor": "rgba(158,193,220,0.12)"}, legend={"orientation": "h"},
+        xaxis={"title": None},
+        yaxis={"title": yaxis_title, "gridcolor": "rgba(158,193,220,0.12)"},
+        legend={"orientation": "h"},
+        hovermode="x unified",
     )
     return figure
 
@@ -371,7 +402,7 @@ cards = st.columns(4, gap="small")
 metric_card(cards[0], "Fleet Bridges", int(summary["bridge_id"].nunique()), "Registered bridge twins on the fleet map.")
 metric_card(cards[1], "Open Anomalies", int(summary["anomaly_count"].sum()), "Events above the calibrated threshold.")
 metric_card(cards[2], "Peak Fleet Risk", f"{float(summary['max_probability'].max()):.3f}", "Highest anomaly probability in the fleet.")
-metric_card(cards[3], "Scoring Engine", metrics.get("model_name", "ensemble"), "Stacked spatiotemporal ensemble with XAI.")
+metric_card(cards[3], "Scoring Engine", format_model_name(metrics.get("model_name", "ensemble")), "Stacked spatiotemporal ensemble with XAI.")
 
 top_left, top_right = st.columns([1.45, 0.85], gap="large")
 with top_left:
@@ -442,36 +473,40 @@ sensor_file = bridge_dir / "sensor_data.csv"
 mask_meta_file = bridge_dir / "insar_mask_metadata.csv"
 local_xai_file = bridge_dir / "xai_top_factors.csv"
 
-tabs = st.tabs(["Telemetry", "InSAR Intelligence", "Explainability", "Event Ledger", "AI Reports"])
+tabs = st.tabs(["Telemetry", "InSAR Intelligence", "Explainability", "Event Ledger","CrewAgent Report"])
 
 with tabs[0]:
     row = st.columns(2, gap="large")
     if gnss_file.exists():
         gnss = pd.read_csv(gnss_file)
-        gnss["timestamp"] = pd.to_datetime(gnss["timestamp"], errors="coerce")
-        gnss = gnss.dropna(subset=["timestamp"])
-        gnss = gnss.sort_values("timestamp")
-        gnss["dx"] = gnss["x"].diff().fillna(0)
-        gnss["dy"] = gnss["y"].diff().fillna(0)
-        gnss["dz"] = gnss["z"].diff().fillna(0)
-        gnss["horizontal_mm"] = np.sqrt(gnss["dx"]**2 + gnss["dy"]**2) * 1000
-    gnss["vertical_mm"] = gnss["dz"] * 1000
-    gnss["total_mm"] = np.sqrt(gnss["dx"]**2 + gnss["dy"]**2 + gnss["dz"]**2) * 1000
-    gnss["total_mm_smooth"] = gnss["total_mm"].rolling(5).mean()
-    row[0].plotly_chart(
-    line_chart(
-        gnss,
-        ["total_mm_smooth"],   # 👈 key fix
-        "GNSS Displacement (mm)",
-        ["#4dd0e1"]
-    ),
-    use_container_width=True
-)
+        gnss_demo = prepare_gnss_demo_frame(gnss)
+        if gnss_demo.empty:
+            row[0].info("GNSS telemetry is unavailable for the selected bridge.")
+        else:
+            gnss_stats = row[0].columns(3, gap="small")
+            gnss_stats[0].metric("Samples", f"{len(gnss_demo):,}")
+            gnss_stats[1].metric("Peak 3D Drift", f"{gnss_demo['total_mm'].max():.1f} mm")
+            gnss_stats[2].metric("Vertical Span", f"{gnss_demo['z_mm'].max() - gnss_demo['z_mm'].min():.1f} mm")
+            row[0].plotly_chart(
+                line_chart(
+                    gnss_demo,
+                    ["x_mm", "y_mm", "z_mm"],
+                    "GNSS displacement stream",
+                    ["#4dd0e1", "#90caf9", "#ffb86b"],
+                    yaxis_title="Displacement (mm)",
+                ),
+                use_container_width=True,
+            )
+            row[0].caption("Offsets are relative to the first GNSS sample so micro-movements remain visible during the demo.")
+    else:
+        row[0].info("GNSS telemetry file is missing for the selected bridge.")
     if insar_file.exists():
         insar = pd.read_csv(insar_file)
         insar["timestamp"] = pd.to_datetime(insar["timestamp"], errors="coerce")
         insar = insar.dropna(subset=["timestamp"])
         row[1].plotly_chart(line_chart(insar, ["los_displacement"], "InSAR LOS deformation", ["#ff8a65"]), use_container_width=True)
+    else:
+        row[1].info("InSAR timeseries file is missing for the selected bridge.")
     if sensor_file.exists():
         sensor = pd.read_csv(sensor_file)
         sensor["timestamp"] = pd.to_datetime(sensor["timestamp"], errors="coerce")
@@ -479,6 +514,10 @@ with tabs[0]:
         cols = [c for c in ["Strain_microstrain", "Deflection_mm", "Vibration_ms2", "Tilt_deg", "Temperature_C", "Humidity_percent"] if c in sensor.columns]
         if cols:
             st.plotly_chart(line_chart(sensor, cols, "Sensor fusion panel", ["#80cbc4", "#ffd54f", "#ef9a9a", "#b39ddb", "#81d4fa", "#ffcc80"]), use_container_width=True)
+        else:
+            st.info("Sensor telemetry columns are not available for the selected bridge.")
+    else:
+        st.info("Sensor telemetry file is missing for the selected bridge.")
 
 with tabs[1]:
     insar = pd.DataFrame()
@@ -534,6 +573,7 @@ with tabs[3]:
     else:
         display_cols = [c for c in ["timestamp", "anomaly_probability", "Vibration_Anomaly_Location", "Localized_Strain_Hotspot", "Deflection_mm", "Displacement_mm", "Vibration_ms2", "Probability_of_Failure_PoF", "Structural_Health_Index_SHI"] if c in anomalies.columns]
         st.dataframe(anomalies[display_cols].sort_values("anomaly_probability", ascending=False).head(350), use_container_width=True)
+
 
 with tabs[4]:
     section("Generated Engineering Reports")
